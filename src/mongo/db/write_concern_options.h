@@ -39,6 +39,10 @@ class Status;
 
 struct WriteConcernOptions {
 public:
+    // UNSET 默认为它，表示未设置同步模式。
+    // NONE 表示不需要等待其他节点的确认。直接写入内存
+    // FSYNC 表示需要等待数据写入到磁盘。
+    // JOURNAL 表示需要等待数据写入到日志。
     enum class SyncMode { UNSET, NONE, FSYNC, JOURNAL };
 
     static constexpr int kNoTimeout = 0;

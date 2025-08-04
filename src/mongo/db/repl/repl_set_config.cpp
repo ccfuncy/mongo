@@ -772,9 +772,9 @@ void ReplSetConfig::_calculateMajorities() {
         std::count_if(begin(_members), end(_members), [](const auto& x) { return x.isVoter(); });
     const int arbiters =
         std::count_if(begin(_members), end(_members), [](const auto& x) { return x.isArbiter(); });
-    _totalVotingMembers = voters;
-    _majorityVoteCount = voters / 2 + 1;
-    _writeMajority = std::min(_majorityVoteCount, voters - arbiters);
+    _totalVotingMembers = voters; // 5
+    _majorityVoteCount = voters / 2 + 1; //3 
+    _writeMajority = std::min(_majorityVoteCount, voters - arbiters); // 3
 }
 
 void ReplSetConfig::_addInternalWriteConcernModes() {

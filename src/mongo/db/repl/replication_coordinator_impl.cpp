@@ -1709,11 +1709,19 @@ bool ReplicationCoordinatorImpl::_doneWaitingForReplication_inlock(
     return _topCoord->haveTaggedNodesReachedOpTime(opTime, tagPattern.getValue(), useDurableOpTime);
 }
 
+// 用于判断集群中的写入操作是否已经被复制到指定的节点数或满足指定的写模式。
+// opCtx: 操作上下文，包含当前操作的状态和信息。
+// opTime: 要等待的操作时间点。
+// writeConcern: 写入关心选项，指定了等待的节点数或写模式。
+// 返回值：一个包含状态和等待持续时间的结构体，表示操作是否成功
 ReplicationCoordinator::StatusAndDuration ReplicationCoordinatorImpl::awaitReplication(
     OperationContext* opCtx, const OpTime& opTime, const WriteConcernOptions& writeConcern) {
+    // 计时器
     Timer timer;
+    // 检查写关注选项是否有效，并填充未设置的选项
     WriteConcernOptions fixedWriteConcern = populateUnsetWriteConcernOptionsSyncMode(writeConcern);
     stdx::unique_lock<Latch> lock(_mutex);
+    //开始写入复制等待
     auto status = _awaitReplication_inlock(&lock, opCtx, opTime, fixedWriteConcern);
     return {std::move(status), duration_cast<Milliseconds>(timer.elapsed())};
 }
@@ -1743,11 +1751,13 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
 
     // We should never wait for replication if we are holding any locks, because this can
     // potentially block for long time while doing network activity.
+    // 防止当前线程是否持有锁，否则进入写流程后，该线程持有的锁会持续等待阻塞。
     if (opCtx->lockState()->isLocked()) {
         return {ErrorCodes::IllegalOperation,
                 "Waiting for replication not allowed while holding a lock"};
     }
 
+    // 检查集群模式
     const Mode replMode = getReplicationMode();
     if (replMode == modeNone) {
         // no replication check needed (validated above)
@@ -1758,18 +1768,19 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
         // If waiting for the empty optime, always say it's been replicated.
         return Status::OK();
     }
-
+    // 检测当前操作是否被中断，包括切主、超时和killOp等情况
     auto interruptStatus = opCtx->checkForInterruptNoAssert();
     if (!interruptStatus.isOK()) {
         return interruptStatus;
     }
 
     auto checkForStepDown = [&]() -> Status {
+        // 当前集合为复制集，单数不是主节点，那就抛出主节点已下线的错误。
         if (replMode == modeReplSet && !_memberState.primary()) {
             return {ErrorCodes::PrimarySteppedDown,
                     "Primary stepped down while waiting for replication"};
         }
-
+        // 如果当前操作的时间戳的任期与当前协调器的任期不一致，说明主节点已经切换。
         if (opTime.getTerm() != _topCoord->getTerm()) {
             return {
                 ErrorCodes::PrimarySteppedDown,
@@ -1778,7 +1789,7 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
                               << " while waiting for replication, indicating that this node must "
                                  "have stepped down."};
         }
-
+        // 如果当前拓扑正在进行选主操作，返回主节点已下线的错误。
         if (_topCoord->isSteppingDown()) {
             return {ErrorCodes::PrimarySteppedDown,
                     "Received stepdown request while waiting for replication"};
@@ -1790,15 +1801,18 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
     if (!stepdownStatus.isOK()) {
         return stepdownStatus;
     }
-
+    // 写关注模式，没配置majority或wMode为空时，检查写关注节点数。
     if (writeConcern.wMode.empty()) {
+        // 为0时，表示不需要等待任何节点。
+        // 为1时，表示只需要等待本节点的操作时间大于等于opTime。
+        // 如果本节点的操作时间已经大于等于opTime，则直接返回成功
         if (writeConcern.wNumNodes < 1) {
             return Status::OK();
         } else if (writeConcern.wNumNodes == 1 && _getMyLastAppliedOpTime_inlock() >= opTime) {
             return Status::OK();
         }
     }
-
+    // 计算写操作的超时时间
     auto clockSource = opCtx->getServiceContext()->getFastClockSource();
     const auto wTimeoutDate = [&]() -> const Date_t {
         if (writeConcern.wDeadline != Date_t::max()) {
@@ -1812,6 +1826,7 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
     }();
 
     // Must hold _mutex before constructing waitInfo as it will modify _replicationWaiterList
+    // 将该线程注册到_waiterList中，等待复制完成。
     stdx::condition_variable condVar;
     ThreadWaiter waiter(opTime, &writeConcern, &condVar);
     WaiterGuard guard(*lock, &_replicationWaiterList, &waiter);
@@ -1823,7 +1838,7 @@ Status ReplicationCoordinatorImpl::_awaitReplication_inlock(
                   << ", progress: " << _getReplicationProgress(*lock);
         }
     });
-
+    //等待写关注
     while (!_doneWaitingForReplication_inlock(opTime, writeConcern)) {
 
         if (_inShutdown) {
@@ -4190,9 +4205,10 @@ EventHandle ReplicationCoordinatorImpl::_makeEvent() {
     fassert(28825, eventResult.getStatus());
     return eventResult.getValue();
 }
-
+// 写关注的有效性检测
 WriteConcernOptions ReplicationCoordinatorImpl::populateUnsetWriteConcernOptionsSyncMode(
     WriteConcernOptions wc) {
+    // 全局锁定，确保在多线程环境下的线程安全
     stdx::lock_guard<Latch> lock(_mutex);
     return _populateUnsetWriteConcernOptionsSyncMode(lock, wc);
 }
@@ -4203,8 +4219,10 @@ WriteConcernOptions ReplicationCoordinatorImpl::_populateUnsetWriteConcernOption
     if (writeConcern.syncMode == WriteConcernOptions::SyncMode::UNSET) {
         if (writeConcern.wMode == WriteConcernOptions::kMajority &&
             getWriteConcernMajorityShouldJournal_inlock()) {
+            //这里在写关注模式为大多数节点时，设置同步模式为日志同步
             writeConcern.syncMode = WriteConcernOptions::SyncMode::JOURNAL;
         } else {
+            // 否则设置为非同步模式，直接写入内存
             writeConcern.syncMode = WriteConcernOptions::SyncMode::NONE;
         }
     }
